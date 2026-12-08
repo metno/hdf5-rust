@@ -11,11 +11,11 @@
 use std::os::raw::c_int;
 use std::ptr;
 
-use hdf5_sys::h5d::H5D_mpio_no_collective_cause_t;
-use hdf5_sys::h5p::H5Pget_mpio_no_collective_cause;
 use mpi_sys::{MPI_Init, MPI_Initialized, RSMPI_COMM_WORLD};
 
-use hdf5::dataset::{DatasetTransfer, MpioActualTransferMode, MpioTransferMode};
+use hdf5::dataset::{
+    DatasetTransfer, MpioActualTransferMode, MpioNoCollectiveCause, MpioTransferMode,
+};
 use hdf5_metno as hdf5;
 
 fn mpio_file(dir: &tempfile::TempDir) -> hdf5::Result<hdf5::File> {
@@ -30,19 +30,16 @@ fn mpio_file(dir: &tempfile::TempDir) -> hdf5::Result<hdf5::File> {
         .create(dir.path().join("mpio.h5"))
 }
 
-/// Why this rank's last transfer made with `plist` was not collective, as a bit set (0 if it was,
-/// or if no transfer was made with it).
-fn no_collective_cause(plist: &DatasetTransfer) -> u32 {
-    let (mut local, mut global) = (0, 0);
-    assert!(unsafe { H5Pget_mpio_no_collective_cause(plist.id(), &mut local, &mut global) } >= 0);
-    local
+/// Why this rank's last transfer made with `plist` was not collective
+fn no_collective_cause(plist: &DatasetTransfer) -> MpioNoCollectiveCause {
+    plist.no_collective_cause().unwrap().local
 }
 
 /// Whether a transfer was made with `plist` at all: a fresh list reads as neither collective nor
 /// with a cause for not being collective.
 fn transferred(plist: &DatasetTransfer) -> bool {
     plist.actual_io_mode().unwrap() != MpioActualTransferMode::NoCollective
-        || no_collective_cause(plist) != 0
+        || plist.no_collective_cause().unwrap().local.is_empty()
 }
 
 fn transfer(mode: MpioTransferMode) -> hdf5::Result<DatasetTransfer> {
@@ -99,11 +96,7 @@ fn write_a_whole_dataset(file: &hdf5::File) -> hdf5::Result<()> {
     let other = file.new_dataset::<i32>().shape(64).create("other")?;
     other.as_writer().transfer(&independent).write(&data)?;
     assert_eq!(independent.actual_io_mode()?, MpioActualTransferMode::NoCollective);
-    assert_ne!(
-        no_collective_cause(&independent)
-            & H5D_mpio_no_collective_cause_t::H5D_MPIO_SET_INDEPENDENT as u32,
-        0
-    );
+    assert!(no_collective_cause(&independent).contains(MpioNoCollectiveCause::SetIndependent));
 
     let collective = transfer(MpioTransferMode::Collective)?;
     let ds = file.new_dataset::<i32>().shape(64).create("whole")?;

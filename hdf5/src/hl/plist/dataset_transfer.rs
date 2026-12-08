@@ -12,11 +12,12 @@ use std::fmt::{self, Debug};
 use std::ops::Deref;
 
 #[cfg(feature = "have-parallel")]
-use hdf5_sys::h5d::H5D_mpio_actual_io_mode_t;
+use hdf5_sys::h5d::{H5D_mpio_actual_io_mode_t, H5D_mpio_no_collective_cause_t};
 use hdf5_sys::h5p::H5Pcreate;
 #[cfg(feature = "have-parallel")]
 use hdf5_sys::h5p::{
-    H5FD_mpio_xfer_t, H5Pget_dxpl_mpio, H5Pget_mpio_actual_io_mode, H5Pset_dxpl_mpio,
+    H5FD_mpio_xfer_t, H5Pget_dxpl_mpio, H5Pget_mpio_actual_io_mode,
+    H5Pget_mpio_no_collective_cause, H5Pset_dxpl_mpio,
 };
 
 use crate::globals::H5P_DATASET_XFER;
@@ -136,6 +137,30 @@ impl From<H5D_mpio_actual_io_mode_t> for MpioActualTransferMode {
     }
 }
 
+#[cfg(feature = "have-parallel")]
+bitflags::bitflags! {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct MpioNoCollectiveCause: u32 {
+        const Collective = H5D_mpio_no_collective_cause_t::H5D_MPIO_COLLECTIVE as u32;
+        const SetIndependent = H5D_mpio_no_collective_cause_t::H5D_MPIO_SET_INDEPENDENT as u32;
+        const DatatypeConversion = H5D_mpio_no_collective_cause_t::H5D_MPIO_DATATYPE_CONVERSION  as u32;
+        const DataTransforms = H5D_mpio_no_collective_cause_t::H5D_MPIO_DATA_TRANSFORMS as u32;
+        const OptTypesEnvVarDisabled = H5D_mpio_no_collective_cause_t::H5D_MPIO_MPI_OPT_TYPES_ENV_VAR_DISABLED as u32;
+        const NotSimpleOrScalarDataspaces = H5D_mpio_no_collective_cause_t::H5D_MPIO_NOT_SIMPLE_OR_SCALAR_DATASPACES as u32;
+        const NotContiguousOrChunkedDataset = H5D_mpio_no_collective_cause_t::H5D_MPIO_NOT_CONTIGUOUS_OR_CHUNKED_DATASET as u32;
+        const ParallelFilteredWritesDisabled = H5D_mpio_no_collective_cause_t::H5D_MPIO_PARALLEL_FILTERED_WRITES_DISABLED as u32;
+        const ErrorWhileCheckingCollectivePossible = H5D_mpio_no_collective_cause_t::H5D_MPIO_ERROR_WHILE_CHECKING_COLLECTIVE_POSSIBLE as u32;
+        const NoSelectionIO = H5D_mpio_no_collective_cause_t::H5D_MPIO_NO_SELECTION_IO as u32;
+    }
+}
+
+#[cfg(feature = "have-parallel")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MpioNoCollectiveCauseCombined {
+    pub local: MpioNoCollectiveCause,
+    pub global: MpioNoCollectiveCause,
+}
+
 /// Builder used to create dataset transfer property list.
 #[derive(Clone, Debug, Default)]
 pub struct DatasetTransferBuilder {
@@ -230,5 +255,18 @@ impl DatasetTransfer {
         let mut mode = H5D_mpio_actual_io_mode_t::H5D_MPIO_NO_COLLECTIVE;
         h5try!(H5Pget_mpio_actual_io_mode(self.id(), &mut mode));
         Ok(mode.into())
+    }
+
+    /// Why the last transfer was not collective
+    ///
+    /// Returns a bitset of global and local causes
+    #[cfg(feature = "have-parallel")]
+    pub fn no_collective_cause(&self) -> Result<MpioNoCollectiveCauseCombined> {
+        let (mut local, mut global) = (0, 0);
+        h5try!(H5Pget_mpio_no_collective_cause(self.id(), &mut local, &mut global));
+        Ok(MpioNoCollectiveCauseCombined {
+            local: MpioNoCollectiveCause::from_bits_truncate(local),
+            global: MpioNoCollectiveCause::from_bits_truncate(global),
+        })
     }
 }

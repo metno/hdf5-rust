@@ -6,6 +6,7 @@
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
+- Added missing variants to `H5D_mpio_no_collective_cause_t`
 ## hdf5-src unreleased
 
 ## hdf5 0.15.3
