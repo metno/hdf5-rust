@@ -1107,8 +1107,8 @@ mod tests {
         }
         with_tmp_file(|file| {
             let data = ndarray::Array1::<f32>::linspace(0.0, 1.0, 9600);
-            let data = data.insert_axis(Axis(0));
-            let data = data.insert_axis(Axis(0));
+            let data = data.insert_axis(ndarray::Axis(0));
+            let data = data.insert_axis(ndarray::Axis(0));
             file.new_dataset_builder()
                 .chunk((1, 1, 960))
                 .zfp_reversible(vec![1, 1, 960], 4)

@@ -7,7 +7,9 @@
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
 - Added missing variants to `H5D_mpio_no_collective_cause_t`
+- Adding hdf5 2.3.0 as known version
 ## hdf5-src unreleased
+- Bundling hdf5 2.3.0
 
 ## hdf5 0.15.3
 Release date: Nov 24, 2026
