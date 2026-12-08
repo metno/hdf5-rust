@@ -4,7 +4,10 @@ use std::mem;
 pub use self::H5Z_EDC_t::*;
 pub use self::H5Z_SO_scale_type_t::*;
 pub use self::H5Z_cb_return_t::*;
+#[cfg(not(feature = "2.3.0"))]
 pub use self::H5Z_class2_t as H5Z_class_t;
+#[cfg(feature = "2.3.0")]
+pub use self::H5Z_class3_t as H5Z_class_t;
 
 use crate::internal_prelude::*;
 
@@ -57,6 +60,14 @@ pub const H5Z_SCALEOFFSET_USER_NPARMS: c_uint = 2;
 pub const H5Z_SO_INT_MINBITS_DEFAULT: c_uint = 0;
 
 pub const H5Z_CLASS_T_VERS: c_uint = 1;
+pub const H5Z_CLASS_T_VERS_2: c_uint = 2;
+#[cfg(feature = "2.3.0")]
+pub const H5Z_CLASS_T_VERS_3: c_uint = 3;
+
+#[cfg(feature = "2.3.0")]
+pub const H5Z_FEAT_FILTER_THREADSAFE: u64 = 0x0000000000000001;
+#[cfg(feature = "2.3.0")]
+pub const H5Z_FEAT_FILTER_NO_H5_CALLS: u64 = 0x0000000000000002;
 
 pub const H5Z_FILTER_CONFIG_ENCODE_ENABLED: c_uint = 0x0001;
 pub const H5Z_FILTER_CONFIG_DECODE_ENABLED: c_uint = 0x0002;
@@ -138,6 +149,27 @@ pub struct H5Z_class2_t {
 }
 
 impl Default for H5Z_class2_t {
+    fn default() -> Self {
+        unsafe { mem::zeroed() }
+    }
+}
+
+#[cfg(feature = "2.3.0")]
+#[derive(Debug, Copy, Clone)]
+pub struct H5Z_class3_t {
+    pub version: c_int,
+    pub id: H5Z_filter_t,
+    pub encoder_present: c_uint,
+    pub decoder_present: c_uint,
+    pub name: *const c_char,
+    pub can_apply: H5Z_can_apply_func_t,
+    pub set_local: H5Z_set_local_func_t,
+    pub filter: H5Z_func_t,
+    pub feature_flags: u64,
+}
+
+#[cfg(feature = "2.3.0")]
+impl Default for H5Z_class3_t {
     fn default() -> Self {
         unsafe { mem::zeroed() }
     }
