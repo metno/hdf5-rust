@@ -12,7 +12,7 @@ use std::os::raw::c_int;
 use std::ptr;
 
 use hdf5_sys::h5d::{H5D_mpio_actual_io_mode_t, H5D_mpio_no_collective_cause_t};
-use hdf5_sys::h5i::hid_t;
+use hdf5_sys::h5p::{H5Pget_mpio_actual_io_mode, H5Pget_mpio_no_collective_cause};
 use mpi_sys::{MPI_Init, MPI_Initialized, RSMPI_COMM_WORLD};
 
 use hdf5::dataset::{DatasetTransfer, MpioTransferMode};
@@ -28,16 +28,6 @@ fn mpio_file(dir: &tempfile::TempDir) -> hdf5::Result<hdf5::File> {
     hdf5::File::with_options()
         .with_fapl(|p| p.mpio(unsafe { RSMPI_COMM_WORLD }, None))
         .create(dir.path().join("mpio.h5"))
-}
-
-// not bound by `hdf5-sys`; part of the library since 1.8.8 and 1.8.10
-unsafe extern "C" {
-    fn H5Pget_mpio_actual_io_mode(
-        plist_id: hid_t, actual_io_mode: *mut H5D_mpio_actual_io_mode_t,
-    ) -> hdf5_sys::h5::herr_t;
-    fn H5Pget_mpio_no_collective_cause(
-        plist_id: hid_t, local_no_collective_cause: *mut u32, global_no_collective_cause: *mut u32,
-    ) -> hdf5_sys::h5::herr_t;
 }
 
 /// How HDF5 actually did the last transfer made with `plist`.
