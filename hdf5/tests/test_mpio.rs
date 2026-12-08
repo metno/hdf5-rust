@@ -11,11 +11,11 @@
 use std::os::raw::c_int;
 use std::ptr;
 
-use hdf5_sys::h5d::{H5D_mpio_actual_io_mode_t, H5D_mpio_no_collective_cause_t};
-use hdf5_sys::h5p::{H5Pget_mpio_actual_io_mode, H5Pget_mpio_no_collective_cause};
+use hdf5_sys::h5d::H5D_mpio_no_collective_cause_t;
+use hdf5_sys::h5p::H5Pget_mpio_no_collective_cause;
 use mpi_sys::{MPI_Init, MPI_Initialized, RSMPI_COMM_WORLD};
 
-use hdf5::dataset::{DatasetTransfer, MpioTransferMode};
+use hdf5::dataset::{DatasetTransfer, MpioActualTransferMode, MpioTransferMode};
 use hdf5_metno as hdf5;
 
 fn mpio_file(dir: &tempfile::TempDir) -> hdf5::Result<hdf5::File> {
@@ -30,13 +30,6 @@ fn mpio_file(dir: &tempfile::TempDir) -> hdf5::Result<hdf5::File> {
         .create(dir.path().join("mpio.h5"))
 }
 
-/// How HDF5 actually did the last transfer made with `plist`.
-fn actual_io_mode(plist: &DatasetTransfer) -> H5D_mpio_actual_io_mode_t {
-    let mut mode = H5D_mpio_actual_io_mode_t::H5D_MPIO_NO_COLLECTIVE;
-    assert!(unsafe { H5Pget_mpio_actual_io_mode(plist.id(), &mut mode) } >= 0);
-    mode
-}
-
 /// Why this rank's last transfer made with `plist` was not collective, as a bit set (0 if it was,
 /// or if no transfer was made with it).
 fn no_collective_cause(plist: &DatasetTransfer) -> u32 {
@@ -48,7 +41,7 @@ fn no_collective_cause(plist: &DatasetTransfer) -> u32 {
 /// Whether a transfer was made with `plist` at all: a fresh list reads as neither collective nor
 /// with a cause for not being collective.
 fn transferred(plist: &DatasetTransfer) -> bool {
-    actual_io_mode(plist) != H5D_mpio_actual_io_mode_t::H5D_MPIO_NO_COLLECTIVE
+    plist.actual_io_mode().unwrap() != MpioActualTransferMode::NoCollective
         || no_collective_cause(plist) != 0
 }
 
@@ -79,10 +72,10 @@ fn write_a_filtered_dataset(file: &hdf5::File) -> hdf5::Result<()> {
 
     let collective = transfer(MpioTransferMode::Collective)?;
     ds.as_writer().transfer(&collective).write_slice(&data[..500], 0..500)?;
-    assert_eq!(actual_io_mode(&collective), H5D_mpio_actual_io_mode_t::H5D_MPIO_CHUNK_COLLECTIVE);
+    assert_eq!(collective.actual_io_mode()?, MpioActualTransferMode::ChunkCollective);
     let collective = transfer(MpioTransferMode::Collective)?;
     ds.as_writer().transfer(&collective).write_slice(&data[500..], 500..1000)?;
-    assert_eq!(actual_io_mode(&collective), H5D_mpio_actual_io_mode_t::H5D_MPIO_CHUNK_COLLECTIVE);
+    assert_eq!(collective.actual_io_mode()?, MpioActualTransferMode::ChunkCollective);
 
     // a rank with nothing to write still calls into HDF5, as a collective write needs
     let empty = transfer(MpioTransferMode::Collective)?;
@@ -105,7 +98,7 @@ fn write_a_whole_dataset(file: &hdf5::File) -> hdf5::Result<()> {
     let independent = transfer(MpioTransferMode::Independent)?;
     let other = file.new_dataset::<i32>().shape(64).create("other")?;
     other.as_writer().transfer(&independent).write(&data)?;
-    assert_eq!(actual_io_mode(&independent), H5D_mpio_actual_io_mode_t::H5D_MPIO_NO_COLLECTIVE);
+    assert_eq!(independent.actual_io_mode()?, MpioActualTransferMode::NoCollective);
     assert_ne!(
         no_collective_cause(&independent)
             & H5D_mpio_no_collective_cause_t::H5D_MPIO_SET_INDEPENDENT as u32,
@@ -115,10 +108,7 @@ fn write_a_whole_dataset(file: &hdf5::File) -> hdf5::Result<()> {
     let collective = transfer(MpioTransferMode::Collective)?;
     let ds = file.new_dataset::<i32>().shape(64).create("whole")?;
     ds.as_writer().transfer(&collective).write(&data)?;
-    assert_eq!(
-        actual_io_mode(&collective),
-        H5D_mpio_actual_io_mode_t::H5D_MPIO_CONTIGUOUS_COLLECTIVE
-    );
+    assert_eq!(collective.actual_io_mode()?, MpioActualTransferMode::ContiguousCollective);
     assert_eq!(ds.as_reader().transfer(&collective).read_raw::<i32>()?, data);
 
     Ok(())

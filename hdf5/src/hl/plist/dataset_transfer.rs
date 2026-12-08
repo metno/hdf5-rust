@@ -11,9 +11,13 @@ Not implemented:
 use std::fmt::{self, Debug};
 use std::ops::Deref;
 
+#[cfg(feature = "have-parallel")]
+use hdf5_sys::h5d::H5D_mpio_actual_io_mode_t;
 use hdf5_sys::h5p::H5Pcreate;
 #[cfg(feature = "have-parallel")]
-use hdf5_sys::h5p::{H5FD_mpio_xfer_t, H5Pget_dxpl_mpio, H5Pset_dxpl_mpio};
+use hdf5_sys::h5p::{
+    H5FD_mpio_xfer_t, H5Pget_dxpl_mpio, H5Pget_mpio_actual_io_mode, H5Pset_dxpl_mpio,
+};
 
 use crate::globals::H5P_DATASET_XFER;
 use crate::internal_prelude::*;
@@ -110,6 +114,28 @@ impl From<MpioTransferMode> for H5FD_mpio_xfer_t {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpioActualTransferMode {
+    NoCollective,
+    ChunkIndependent,
+    ChunkCollective,
+    ChunkMixed,
+    ContiguousCollective,
+}
+
+#[cfg(feature = "have-parallel")]
+impl From<H5D_mpio_actual_io_mode_t> for MpioActualTransferMode {
+    fn from(mode: H5D_mpio_actual_io_mode_t) -> Self {
+        match mode {
+            H5D_mpio_actual_io_mode_t::H5D_MPIO_NO_COLLECTIVE => Self::NoCollective,
+            H5D_mpio_actual_io_mode_t::H5D_MPIO_CHUNK_INDEPENDENT => Self::ChunkIndependent,
+            H5D_mpio_actual_io_mode_t::H5D_MPIO_CHUNK_COLLECTIVE => Self::ChunkCollective,
+            H5D_mpio_actual_io_mode_t::H5D_MPIO_CHUNK_MIXED => Self::ChunkMixed,
+            H5D_mpio_actual_io_mode_t::H5D_MPIO_CONTIGUOUS_COLLECTIVE => Self::ContiguousCollective,
+        }
+    }
+}
+
 /// Builder used to create dataset transfer property list.
 #[derive(Clone, Debug, Default)]
 pub struct DatasetTransferBuilder {
@@ -196,5 +222,13 @@ impl DatasetTransfer {
     #[cfg(feature = "have-parallel")]
     pub fn mpio(&self) -> MpioTransferMode {
         self.get_mpio().unwrap_or_default()
+    }
+
+    /// How HDF5 did the last transfer
+    #[cfg(feature = "have-parallel")]
+    pub fn actual_io_mode(&self) -> Result<MpioActualTransferMode> {
+        let mut mode = H5D_mpio_actual_io_mode_t::H5D_MPIO_NO_COLLECTIVE;
+        h5try!(H5Pget_mpio_actual_io_mode(self.id(), &mut mode));
+        Ok(mode.into())
     }
 }
