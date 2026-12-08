@@ -10,6 +10,8 @@ use crate::h5mm::{H5MM_allocate_t, H5MM_free_t};
 use crate::h5t::{H5T_conv_except_func_t, H5T_cset_t};
 use crate::h5z::{H5Z_EDC_t, H5Z_SO_scale_type_t, H5Z_filter_func_t, H5Z_filter_t};
 
+#[cfg(feature = "1.8.8")]
+use crate::h5d::H5D_mpio_actual_io_mode_t;
 #[cfg(feature = "1.8.9")]
 use crate::h5fd::H5FD_file_image_callbacks_t;
 #[cfg(feature = "1.8.9")]
@@ -634,6 +636,16 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub unsafe fn H5Pset_elink_file_cache_size(plist_id: hid_t, efc_size: c_uint) -> herr_t;
     pub unsafe fn H5Pget_elink_file_cache_size(plist_id: hid_t, efc_size: *mut c_uint) -> herr_t;
+}
+
+#[cfg(feature = "1.8.8")]
+unsafe extern "C" {
+    pub unsafe fn H5Pget_mpio_actual_io_mode(
+        plist_id: hid_t, actual_io_mode: *mut H5D_mpio_actual_io_mode_t,
+    ) -> herr_t;
+    pub unsafe fn H5Pget_mpio_no_collective_cause(
+        plist_id: hid_t, local_no_collective_cause: *mut u32, global_no_collective_cause: *mut u32,
+    ) -> herr_t;
 }
 
 #[cfg(feature = "1.8.9")]

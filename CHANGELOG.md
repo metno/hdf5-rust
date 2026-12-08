@@ -1,9 +1,12 @@
 # Changelog
 
 ## hdf5 unreleased
+- Added `DatasetTransfer` and `DatasetTransferBuilder` (the dataset transfer property list), with `MpioTransferMode` to choose an independent or collective MPI-IO transfer (requires a parallel HDF5)
+- Added `Reader::transfer` and `Writer::transfer` to read and write datasets with a given transfer property list; with one set, a read or write of an empty selection still takes part in a collective transfer instead of returning early
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
+- Added missing variants to `H5D_mpio_no_collective_cause_t`
 ## hdf5-src unreleased
 
 ## hdf5 0.15.3
