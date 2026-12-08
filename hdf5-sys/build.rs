@@ -62,6 +62,7 @@ impl Debug for Version {
 fn known_hdf5_versions() -> Vec<Version> {
     // Keep up to date with known_hdf5_versions in hdf5
     let mut vs = Vec::new();
+    vs.extend((0..=0).map(|v| Version::new(2, 3, v))); // 2.3.[0]
     vs.extend((0..=0).map(|v| Version::new(2, 2, v))); // 2.2.[0]
     vs.extend((0..=1).map(|v| Version::new(2, 1, v))); // 2.1.[0-1]
     vs.extend((0..=0).map(|v| Version::new(2, 0, v))); // 2.0.[0]
