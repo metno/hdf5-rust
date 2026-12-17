@@ -809,6 +809,28 @@ pub mod tests {
         })
     }
 
+    /// A null dataspace has no dimensions and no element, so there is no scalar to read.
+    #[test]
+    pub fn test_read_scalar_null_dataspace() {
+        use hdf5_types::VarLenUnicode;
+
+        with_tmp_file(|file| {
+            let ds = file.new_dataset::<u64>().shape(Extents::Null).create("d").unwrap();
+            let err = ds.read_scalar::<u64>().unwrap_err();
+            assert_eq!(err.to_string(), "trying to read a non-scalar using a scalar method");
+            assert_is_internal(&err);
+
+            let attr = file.new_attr::<VarLenUnicode>().shape(Extents::Null).create("a").unwrap();
+            let err = attr.read_scalar::<VarLenUnicode>().unwrap_err();
+            assert_eq!(err.to_string(), "cannot read a scalar from a null dataspace");
+            assert_is_internal(&err);
+
+            // nothing to read, as before
+            assert!(ds.read_raw::<u64>().unwrap().is_empty());
+            assert!(attr.read_raw::<VarLenUnicode>().unwrap().is_empty());
+        })
+    }
+
     /// Writing an array whose shape does not match the destination.
     #[test]
     pub fn test_write_shape_mismatch() {
