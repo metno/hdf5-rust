@@ -14,6 +14,20 @@ use crate::hl::plist::dataset_transfer::DatasetTransfer;
 use crate::hl::selection::RawSelection;
 use crate::internal_prelude::*;
 
+/// Returns the number of elements in an array of the given shape.
+///
+/// The shape of a dataset comes from the file, where each dimension is an independent 64-bit
+/// number that HDF5 does not check the product of, so the product can overflow.
+fn checked_size(shape: &[Ix]) -> Result<usize> {
+    if shape.contains(&0) {
+        return Ok(0);
+    }
+    shape
+        .iter()
+        .try_fold(1_usize, |size, &dim| size.checked_mul(dim))
+        .ok_or_else(|| format!("Number of elements in shape {shape:?} overflows usize").into())
+}
+
 /// A type for reading data from a [`Container`].
 #[derive(Debug)]
 pub struct Reader<'a> {
@@ -101,7 +115,7 @@ impl<'a> Reader<'a> {
         let obj_space = self.obj.space()?;
 
         let out_shape = selection.out_shape(obj_space.shape())?;
-        let out_size: Ix = out_shape.iter().product();
+        let out_size: Ix = checked_size(&out_shape)?;
         let fspace = obj_space.select(selection)?;
 
         if let Some(ndim) = D::NDIM {
@@ -125,7 +139,7 @@ impl<'a> Reader<'a> {
                 let mut buf: Vec<T> = Vec::new();
                 self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
             }
-            Ok(unsafe { Array::from_shape_vec_unchecked(out_shape, vec![]).into_dimensionality()? })
+            Ok(ArrayD::from_shape_vec(out_shape, vec![])?.into_dimensionality()?)
         } else if obj_space.ndim() == 0 {
             self.read()
         } else {
@@ -157,7 +171,10 @@ impl<'a> Reader<'a> {
 
     /// Reads a dataset/attribute into a vector in memory order.
     pub fn read_raw<T: H5Type>(&self) -> Result<Vec<T>> {
-        let size = self.obj.space()?.size();
+        let space = self.obj.space()?;
+        // HDF5 counts the elements without an overflow check, and reads by that count
+        checked_size(&space.shape())?;
+        let size = space.size();
         let mut vec = Vec::with_capacity(size);
         self.read_into_buf(vec.as_mut_ptr(), None, None).map(|()| {
             unsafe {
@@ -172,7 +189,10 @@ impl<'a> Reader<'a> {
     where
         T: H5Type + Copy,
     {
-        let obj_size = self.obj.space()?.size();
+        let space = self.obj.space()?;
+        // HDF5 counts the elements without an overflow check, and reads by that count
+        checked_size(&space.shape())?;
+        let obj_size = space.size();
 
         if buff.len() < obj_size {
             fail!("Buffer size does not match with dataset");
@@ -312,7 +332,7 @@ impl<'a> Writer<'a> {
         let obj_space = self.obj.space()?;
 
         let out_shape = selection.out_shape(obj_space.shape())?;
-        let out_size: Ix = out_shape.iter().product();
+        let out_size: Ix = checked_size(&out_shape)?;
         let fspace = obj_space.select(selection)?;
         let view = arr.into();
 
@@ -399,7 +419,7 @@ impl<'a> Writer<'a> {
         );
 
         let src = view.len();
-        let dst = self.obj.get_shape()?.size();
+        let dst = checked_size(&self.obj.get_shape()?)?;
         if src != dst {
             fail!("length mismatch when writing: memory = {:?}, destination = {:?}", src, dst);
         }
@@ -608,8 +628,11 @@ impl Container {
     }
 
     /// Returns the total number of elements in the dataset/attribute.
-    pub fn size(&self) -> usize {
-        self.shape().iter().product()
+    ///
+    /// Fails if the number of elements does not fit a `usize`, which the shape stored in a
+    /// file can be made to do.
+    pub fn size(&self) -> Result<usize> {
+        checked_size(&self.shape())
     }
 
     /// Returns whether this dataset/attribute is a scalar.
@@ -805,6 +828,78 @@ pub mod tests {
             let scalar = file.new_dataset::<i32>().shape(()).create("s").unwrap();
             scalar.write_scalar(&42i32).unwrap();
             assert_eq!(scalar.read_scalar::<i32>().unwrap(), 42);
+        })
+    }
+
+    /// A shape whose number of elements overflows, which HDF5 stores and counts as 0 or as
+    /// some other number.
+    #[test]
+    pub fn test_element_count_overflow() {
+        use hdf5_sys::h5d::H5Dcreate2;
+        use hdf5_sys::h5p::{H5Pcreate, H5Pset_chunk};
+        use hdf5_sys::h5s::H5Screate_simple;
+        use ndarray::{Array4, Ix4, IxDyn};
+
+        fn create(file: &File, name: &str, dims: [hsize_t; 4]) -> Dataset {
+            let name = to_cstring(name).unwrap();
+            let dtype = Datatype::from_type::<u8>().unwrap();
+            h5lock!({
+                let space = Dataspace::from_id(H5Screate_simple(4, dims.as_ptr(), dims.as_ptr()));
+                let dcpl = PropertyList::from_id(H5Pcreate(*crate::globals::H5P_DATASET_CREATE));
+                let (space, dcpl) = (space.unwrap(), dcpl.unwrap());
+                let chunk: [hsize_t; 4] = [1, 1, 1, 2];
+                assert!(H5Pset_chunk(dcpl.id(), 4, chunk.as_ptr()) >= 0);
+                Dataset::from_id(H5Dcreate2(
+                    file.id(),
+                    name.as_ptr(),
+                    dtype.id(),
+                    space.id(),
+                    H5P_DEFAULT,
+                    dcpl.id(),
+                    H5P_DEFAULT,
+                ))
+                .unwrap()
+            })
+        }
+
+        with_tmp_file(|file| {
+            // 2^64 elements, counted as 0, and 2^64 + 2^48, counted as 2^48
+            let (zero, wrapped) = ([1 << 16; 4], [1 << 16, 1 << 16, 1 << 16, (1 << 16) + 1]);
+            for (name, dims) in [("zero", zero), ("wrapped", wrapped)] {
+                let ds = create(&file, name, dims);
+                let shape = ds.shape();
+                assert_eq!(shape, dims.map(|dim| dim as usize));
+
+                let msg = format!("Number of elements in shape {shape:?} overflows usize");
+                let err = ds.size().unwrap_err();
+                assert_eq!(err.to_string(), msg);
+                assert_is_internal(&err);
+                let err = ds.read_slice::<u8, _, Ix4>(s![.., .., .., ..]).unwrap_err();
+                assert_eq!(err.to_string(), msg);
+                assert_is_internal(&err);
+                let err = ds.read_slice::<u8, _, IxDyn>(s![.., .., .., ..]).unwrap_err();
+                assert_eq!(err.to_string(), msg);
+                let err = ds.read_raw::<u8>().unwrap_err();
+                assert_eq!(err.to_string(), msg);
+                assert_is_internal(&err);
+                assert!(ds.read_dyn::<u8>().is_err());
+                let err = ds.read_into_raw(&mut [0_u8; 8]).unwrap_err();
+                assert_eq!(err.to_string(), msg);
+                let err = ds.write_raw(&[0_u8; 2]).unwrap_err();
+                assert_eq!(err.to_string(), msg);
+                let ones = Array4::<u8>::ones((1, 1, 3, 2));
+                let err = ds.write_slice(&ones, s![.., .., .., ..]).unwrap_err();
+                assert_eq!(err.to_string(), msg);
+            }
+
+            // a dimension of length zero leaves no elements, whatever the other ones are
+            let ds = create(&file, "empty", [1 << 16, 1 << 16, 0, 1 << 16]);
+            assert_eq!(ds.size().unwrap(), 0);
+            assert!(ds.read_raw::<u8>().unwrap().is_empty());
+            assert_eq!(
+                ds.read_slice::<u8, _, Ix4>(s![..2, ..2, .., ..2]).unwrap().dim(),
+                (2, 2, 0, 2)
+            );
         })
     }
 
