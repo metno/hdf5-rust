@@ -394,14 +394,14 @@ pub mod attribute_tests {
         with_tmp_file(|file| {
             let d = file.new_attr::<f32>().shape((2, 3)).create("name1").unwrap();
             assert_eq!(d.shape(), vec![2, 3]);
-            assert_eq!(d.size(), 6);
+            assert_eq!(d.size().unwrap(), 6);
             assert_eq!(d.ndim(), 2);
             assert_eq!(d.is_scalar(), false);
             assert_eq!(d.name(), "name1");
 
             let d = file.new_attr::<u8>().shape(()).create("name2").unwrap();
             assert_eq!(d.shape(), vec![]);
-            assert_eq!(d.size(), 1);
+            assert_eq!(d.size().unwrap(), 1);
             assert_eq!(d.ndim(), 0);
             assert_eq!(d.is_scalar(), true);
             assert_eq!(d.name(), "name2");

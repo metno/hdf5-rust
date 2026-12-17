@@ -42,7 +42,7 @@ mod example {
         for i in 0..NUM_CHUNKS * CHUNK_SIZE {
             buf.push(i);
             if buf.len() == CHUNK_SIZE {
-                let current_size = ds.size();
+                let current_size = ds.size()?;
                 println!("[{i}] writing new chunk, current size = {current_size}");
                 ds.resize((current_size + CHUNK_SIZE,))?;
                 ds.write_slice(&buf, current_size..current_size + CHUNK_SIZE)?;
