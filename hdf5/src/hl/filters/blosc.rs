@@ -14,6 +14,7 @@ pub use blosc_sys::{
     BLOSC_BITSHUFFLE, BLOSC_BLOSCLZ, BLOSC_MAX_TYPESIZE, BLOSC_NOSHUFFLE, BLOSC_SHUFFLE,
     BLOSC_VERSION_FORMAT,
 };
+use blosc_sys::{BLOSC_MAX_BUFFERSIZE, BLOSC_MIN_HEADER_LENGTH};
 
 #[cfg(feature = "blosc-lz4")]
 pub use blosc_sys::BLOSC_LZ4;
@@ -199,7 +200,7 @@ unsafe extern "C" fn filter_blosc(
     if flags & H5Z_FLAG_REVERSE == 0 {
         unsafe { filter_blosc_compress(&cfg, nbytes, buf_size, buf) }
     } else {
-        unsafe { filter_blosc_decompress(&cfg, buf_size, buf) }
+        unsafe { filter_blosc_decompress(&cfg, nbytes, buf_size, buf) }
     }
 }
 
@@ -226,8 +227,15 @@ unsafe fn filter_blosc_compress(
 }
 
 unsafe fn filter_blosc_decompress(
-    cfg: &BloscConfig, buf_size: *mut size_t, buf: *mut *mut c_void,
+    cfg: &BloscConfig, nbytes: size_t, buf_size: *mut size_t, buf: *mut *mut c_void,
 ) -> size_t {
+    // The chunk comes from the file and its Blosc header is untrusted: `blosc_decompress`
+    // has no source length parameter and bounds its reads by the compressed size stored
+    // in the header, so that size must be checked against the number of bytes we hold.
+    if nbytes < BLOSC_MIN_HEADER_LENGTH as size_t {
+        h5err!("Blosc chunk is shorter than the Blosc header", H5E_PLIST, H5E_CALLBACK);
+        return 0;
+    }
     let mut outbuf_size: size_t = cfg.outbuf_size;
     let (mut cbytes, mut blocksize): (size_t, size_t) = (0, 0);
     blosc_cbuffer_sizes(
@@ -236,6 +244,13 @@ unsafe fn filter_blosc_decompress(
         addr_of_mut!(cbytes),
         addr_of_mut!(blocksize),
     );
+    if cbytes < BLOSC_MIN_HEADER_LENGTH as size_t
+        || cbytes > nbytes
+        || outbuf_size > BLOSC_MAX_BUFFERSIZE as size_t
+    {
+        h5err!("Blosc header is inconsistent with the chunk size", H5E_PLIST, H5E_CALLBACK);
+        return 0;
+    }
     let outbuf = libc::malloc(outbuf_size);
     if outbuf.is_null() {
         h5err!("Can't allocate decompression buffer", H5E_PLIST, H5E_CALLBACK);
@@ -251,5 +266,83 @@ unsafe fn filter_blosc_decompress(
         libc::free(outbuf);
         h5err!("Blosc decompression error", H5E_PLIST, H5E_CALLBACK);
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const N: usize = 4096;
+    // Same cd_values as written by `set_local_blosc` for a chunk of N u8 (blosclz, level 5).
+    const CD_VALUES: [c_uint; 7] = [BLOSC_FILTER_VERSION, BLOSC_VERSION_FORMAT, 1, N as _, 5, 1, 0];
+
+    /// Runs the filter on a malloc'ed copy of `chunk` and returns the output, if any.
+    fn run_filter(flags: c_uint, chunk: &[u8]) -> Option<Vec<u8>> {
+        register_blosc().unwrap();
+        h5lock!({
+            let mut buf = libc::malloc(chunk.len().max(1));
+            assert!(!buf.is_null());
+            ptr::copy_nonoverlapping(chunk.as_ptr(), buf.cast::<u8>(), chunk.len());
+            let mut buf_size: size_t = chunk.len();
+            let ret = filter_blosc(
+                flags,
+                CD_VALUES.len(),
+                CD_VALUES.as_ptr(),
+                chunk.len(),
+                addr_of_mut!(buf_size),
+                addr_of_mut!(buf),
+            );
+            let out = (ret != 0).then(|| slice::from_raw_parts(buf.cast::<u8>(), ret).to_vec());
+            libc::free(buf);
+            out
+        })
+    }
+
+    fn header(flags: u8, nbytes: u32, cbytes: u32) -> Vec<u8> {
+        let mut h = vec![BLOSC_VERSION_FORMAT as u8, 1, flags, 1];
+        h.extend_from_slice(&nbytes.to_le_bytes());
+        h.extend_from_slice(&nbytes.to_le_bytes());
+        h.extend_from_slice(&cbytes.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn test_blosc_filter_roundtrip() {
+        let data: Vec<u8> = (0..N).map(|i| (i / 16) as u8).collect();
+        let compressed = run_filter(0, &data).unwrap();
+        assert!(compressed.len() < N);
+        assert_eq!(run_filter(H5Z_FLAG_REVERSE, &compressed).unwrap(), data);
+        // a chunk that is cut short must be rejected, not read past its end
+        assert!(run_filter(H5Z_FLAG_REVERSE, &compressed[..compressed.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn test_blosc_filter_rejects_bad_header() {
+        const MEMCPYED: u8 = 0x02;
+        const DONT_SPLIT: u8 = 0x10;
+
+        // shorter than the header
+        assert!(run_filter(H5Z_FLAG_REVERSE, &[BLOSC_VERSION_FORMAT as u8]).is_none());
+
+        // header only, claiming that N raw bytes follow
+        let chunk = header(MEMCPYED, N as _, N as u32 + 16);
+        assert!(run_filter(H5Z_FLAG_REVERSE, &chunk).is_none());
+
+        // header only, claiming that 512 MiB of raw bytes follow
+        let chunk = header(MEMCPYED, 512 << 20, (512 << 20) + 16);
+        assert!(run_filter(H5Z_FLAG_REVERSE, &chunk).is_none());
+
+        // full-size chunk whose only block claims to hold N raw bytes starting at its last 4
+        // bytes; only passes the bounds checks of Blosc if the header's compressed size does
+        let mut chunk = header(DONT_SPLIT, N as _, 0x7fff_ffff);
+        chunk.extend_from_slice(&(N as u32 - 4).to_le_bytes());
+        chunk.resize(N - 4, 0xee);
+        chunk.extend_from_slice(&(N as u32).to_le_bytes());
+        assert!(run_filter(H5Z_FLAG_REVERSE, &chunk).is_none());
+
+        // compressed size smaller than the header itself
+        let chunk = header(MEMCPYED, 0, 0);
+        assert!(run_filter(H5Z_FLAG_REVERSE, &chunk).is_none());
     }
 }
