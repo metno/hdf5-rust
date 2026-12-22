@@ -1,6 +1,8 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking**: `Container::size` (and so `Dataset::size` and `Attribute::size`) now returns `Result<usize>`, failing when the number of elements in the shape overflows `usize` instead of wrapping or panicking
+- Fixed reading and writing a dataset whose shape has more elements than fit a `usize`: these now fail instead of panicking or returning an array that reads out of bounds
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
