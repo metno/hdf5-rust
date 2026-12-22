@@ -515,13 +515,18 @@ impl Datatype {
                     Ok(TD::Float(size))
                 }
                 H5T_class_t::H5T_ENUM => {
-                    // H5Tget_member_value copies `size` bytes (the size of the enum's integer
-                    // base type, which a file can set freely) into the destination, so the
-                    // size must be known to fit `value` before any member is read
+                    // Only enum widths up to 8 bytes are supported by us
+                    // as we cast to u64 but arbitrary widths are supported in hdf5-c
                     IntSize::from_int(size).ok_or("Invalid size of integer datatype")?;
-                    let mut members: Vec<EnumMember> = Vec::new();
-                    for idx in 0..h5try!(H5Tget_nmembers(id)) as _ {
-                        let mut value: u64 = 0;
+                    type IntMax = u64;
+                    assert!(
+                        size <= std::mem::size_of::<IntMax>(),
+                        "Internal enum type width must be increased to support larger enums"
+                    );
+                    let nmembers = h5try!(H5Tget_nmembers(id));
+                    let mut members: Vec<EnumMember> = Vec::with_capacity(nmembers as usize);
+                    for idx in 0..nmembers as _ {
+                        let mut value: IntMax = 0;
                         h5try!(H5Tget_member_value(id, idx, addr_of_mut!(value).cast()));
                         let name = H5Tget_member_name(id, idx);
                         if name.is_null() {
@@ -808,8 +813,7 @@ mod tests {
     fn test_to_descriptor_enum_wide_base() {
         use hdf5_sys::h5t::H5Tenum_insert;
 
-        // an enum over a 32-byte integer: its member values do not fit a u64 (debug builds
-        // of HDF5 assert on enums wider than this when sorting members)
+        // Create enum with unsupported integer width (too wide)
         const SIZE: usize = 32;
         let base = Datatype::from_type::<u8>().unwrap();
         let (base, dtype) = h5lock!({
