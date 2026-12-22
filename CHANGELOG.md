@@ -1,6 +1,7 @@
 # Changelog
 
 ## hdf5 unreleased
+- Fixed missing validation for arbitrarily sized enum
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased

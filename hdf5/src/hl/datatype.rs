@@ -515,11 +515,23 @@ impl Datatype {
                     Ok(TD::Float(size))
                 }
                 H5T_class_t::H5T_ENUM => {
-                    let mut members: Vec<EnumMember> = Vec::new();
-                    for idx in 0..h5try!(H5Tget_nmembers(id)) as _ {
-                        let mut value: u64 = 0;
+                    // Only enum widths up to 8 bytes are supported by us
+                    // as we cast to u64 but arbitrary widths are supported in hdf5-c
+                    IntSize::from_int(size).ok_or("Invalid size of integer datatype")?;
+                    type IntMax = u64;
+                    assert!(
+                        size <= std::mem::size_of::<IntMax>(),
+                        "Internal enum type width must be increased to support larger enums"
+                    );
+                    let nmembers = h5try!(H5Tget_nmembers(id));
+                    let mut members: Vec<EnumMember> = Vec::with_capacity(nmembers as usize);
+                    for idx in 0..nmembers as _ {
+                        let mut value: IntMax = 0;
                         h5try!(H5Tget_member_value(id, idx, addr_of_mut!(value).cast()));
                         let name = H5Tget_member_name(id, idx);
+                        if name.is_null() {
+                            return Err(Error::query().unwrap_or_else(|error| error));
+                        }
                         members.push(EnumMember { name: string_from_cstr(name), value });
                         h5_free_memory(name.cast());
                     }
@@ -794,6 +806,35 @@ mod tests {
                     .iter()
                     .all(|ct| ct.as_datatype().is_committed())
             );
+        });
+    }
+
+    #[test]
+    fn test_to_descriptor_enum_wide_base() {
+        use hdf5_sys::h5t::H5Tenum_insert;
+
+        // Create enum with unsupported integer width (too wide)
+        const SIZE: usize = 32;
+        let base = Datatype::from_type::<u8>().unwrap();
+        let (base, dtype) = h5lock!({
+            let base = Datatype::from_id(H5Tcopy(base.id())).unwrap();
+            assert!(H5Tset_size(base.id(), SIZE) >= 0);
+            let dtype = Datatype::from_id(H5Tenum_create(base.id())).unwrap();
+            let value = [0x41_u8; SIZE];
+            assert!(H5Tenum_insert(dtype.id(), c"A".as_ptr(), value.as_ptr().cast()) >= 0);
+            (base, dtype)
+        });
+        assert_eq!(base.size(), SIZE);
+        assert_eq!(dtype.size(), SIZE);
+        assert_eq!(
+            dtype.to_descriptor().unwrap_err().to_string(),
+            "Invalid size of integer datatype"
+        );
+
+        with_tmp_file(|file| {
+            let ds = file.new_dataset_builder().empty_as(&dtype).create("wide").unwrap();
+            assert!(ds.dtype().unwrap().to_descriptor().is_err());
+            assert!(ds.read_scalar::<bool>().is_err());
         });
     }
 
