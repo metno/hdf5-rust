@@ -1,11 +1,14 @@
 # Changelog
 
 ## hdf5 unreleased
-- Fixed missing validation for arbitrarily sized enum
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
 ## hdf5-src unreleased
+
+## hdf5 0.15.5
+Release date: Dec 22, 2026
+- Fixed missing validation for arbitrarily sized enum
 
 ## hdf5 0.15.4
 Release date: Dec 08, 2026
