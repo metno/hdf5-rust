@@ -227,6 +227,7 @@ impl<'a> Reader<'a> {
     pub fn read_scalar<T: H5Type>(&self) -> Result<T> {
         let obj_ndim = self.obj.get_shape()?.ndim();
         ensure!(obj_ndim == 0, "ndim mismatch: expected scalar, got {}", obj_ndim);
+        ensure!(self.obj.is_scalar(), "trying to read a non-scalar using a scalar method");
         let mut val = mem::MaybeUninit::<T>::uninit();
         self.read_into_buf(val.as_mut_ptr(), None, None).map(|()| unsafe { val.assume_init() })
     }
