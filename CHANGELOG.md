@@ -1,6 +1,8 @@
 # Changelog
 
 ## hdf5 unreleased
+- Restricted writing of bogus data to files when `FillTime::Never` is set
+- Fixed reading scalars on null dataspaces
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
