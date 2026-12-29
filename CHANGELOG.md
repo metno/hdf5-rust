@@ -5,6 +5,7 @@
 - Fixed reading scalars on null dataspaces
 - Fixed reading and writing a dataset whose shape has more elements than fit a `usize`. Such reads now panics instead of returning an array that could read out of bounds
 - Added `Container::checked_size` as a fallible version of `Container::size`
+- Fixed blosc over/under-runs in filter pipelines
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
