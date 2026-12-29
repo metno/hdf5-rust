@@ -229,9 +229,6 @@ unsafe fn filter_blosc_compress(
 unsafe fn filter_blosc_decompress(
     cfg: &BloscConfig, nbytes: size_t, buf_size: *mut size_t, buf: *mut *mut c_void,
 ) -> size_t {
-    // The chunk comes from the file and its Blosc header is untrusted: `blosc_decompress`
-    // has no source length parameter and bounds its reads by the compressed size stored
-    // in the header, so that size must be checked against the number of bytes we hold.
     if nbytes < BLOSC_MIN_HEADER_LENGTH as size_t {
         h5err!("Blosc chunk is shorter than the Blosc header", H5E_PLIST, H5E_CALLBACK);
         return 0;
@@ -313,7 +310,7 @@ mod tests {
         let compressed = run_filter(0, &data).unwrap();
         assert!(compressed.len() < N);
         assert_eq!(run_filter(H5Z_FLAG_REVERSE, &compressed).unwrap(), data);
-        // a chunk that is cut short must be rejected, not read past its end
+        // a chunk which is too small must fail
         assert!(run_filter(H5Z_FLAG_REVERSE, &compressed[..compressed.len() - 1]).is_none());
     }
 
