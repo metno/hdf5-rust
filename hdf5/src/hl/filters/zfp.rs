@@ -598,6 +598,44 @@ unsafe fn filter_zfp_compress(
     compressed_size
 }
 
+/// Sizes needed to decompress a chunk of `dims` values of `typesize` bytes that is stored with
+/// at least `minbits` bits per block.
+///
+/// Returns the size of the decompressed chunk in bytes, the smallest number of bits the
+/// compressed stream can have, and the largest number of bytes zfp can read from it whatever
+/// the stream contains. `None` if the chunk is empty or a size overflows.
+///
+/// There is no upper limit on the chunk itself: since the 2.0 file format a chunk can be larger
+/// than 4 GiB.
+fn decompress_sizes(
+    typesize: usize, dims: &[usize], minbits: c_uint,
+) -> Option<(usize, u64, usize)> {
+    let ndims = dims.len();
+    if !(1..=MAX_NDIMS).contains(&ndims) {
+        return None;
+    }
+    let mut outbuf_size = typesize;
+    let mut blocks: u64 = 1;
+    for &dim in dims {
+        outbuf_size = outbuf_size.checked_mul(dim)?;
+        blocks = blocks.checked_mul(dim.div_ceil(4) as u64)?;
+    }
+    if outbuf_size == 0 {
+        return None;
+    }
+    // Upper bound on the bits of one block of 4^ndims values: a block header (at most 19 bits),
+    // then for each bit plane one bit per value and a group test, and over all planes at most
+    // two more group-test bits per value. zfp also skips ahead to `minbits`.
+    let values: u64 = 1 << (2 * ndims);
+    let planes = 8 * typesize as u64;
+    let block_bits = (64 + planes * (values + 1) + 2 * values).max(u64::from(minbits));
+    let min_stream_bits = blocks.checked_mul(u64::from(minbits))?;
+    // zfp reads the stream in 64-bit words; keep one spare word.
+    let max_stream_words = blocks.checked_mul(block_bits)?.div_ceil(64).checked_add(1)?;
+    let max_stream_size = usize::try_from(max_stream_words.checked_mul(8)?).ok()?;
+    Some((outbuf_size, min_stream_bits, max_stream_size))
+}
+
 unsafe fn filter_zfp_decompress(
     cfg: &ZfpConfig, nbytes: size_t, buf_size: *mut size_t, buf: *mut *mut c_void,
 ) -> size_t {
@@ -624,13 +662,44 @@ unsafe fn filter_zfp_decompress(
         }
     }
 
-    let mut outbuf_size = cfg.typesize;
-    for i in 0..cfg.ndims as usize {
-        outbuf_size *= cfg.dims[i];
+    // Everything in `cfg` comes from the file, and zfp checks neither the size of the stream it
+    // reads nor that of the array it writes. Work out both from the header before decoding.
+    let sizes = usize::try_from(cfg.ndims)
+        .ok()
+        .and_then(|ndims| cfg.dims.get(..ndims))
+        .and_then(|dims| decompress_sizes(cfg.typesize, dims, (*zfp_stream).minbits));
+    let Some((outbuf_size, min_stream_bits, max_stream_size)) = sizes else {
+        zfp_stream_close(zfp_stream);
+        h5err!("ZFP header describes an invalid or too large chunk", H5E_PLIST, H5E_CALLBACK);
+        return 0;
+    };
+    // Every block takes at least `minbits` bits, in fixed-rate mode exactly that many.
+    if (nbytes as u64).saturating_mul(8) < min_stream_bits {
+        zfp_stream_close(zfp_stream);
+        h5err!("ZFP stream is shorter than its header requires", H5E_PLIST, H5E_CALLBACK);
+        return 0;
     }
+    // In the other modes the length of a block is only known once it has been decoded, so a
+    // corrupt stream can make zfp read further than `nbytes`. Decode from a zero-padded copy that
+    // is as long as the stream can possibly get.
+    let padded = if nbytes < max_stream_size {
+        let padded = libc::calloc(1, max_stream_size);
+        if padded.is_null() {
+            zfp_stream_close(zfp_stream);
+            h5err!("Can't allocate decompression buffer", H5E_PLIST, H5E_CALLBACK);
+            return 0;
+        }
+        ptr::copy_nonoverlapping((*buf).cast::<u8>(), padded.cast::<u8>(), nbytes);
+        padded
+    } else {
+        ptr::null_mut()
+    };
+    let (stream_buf, stream_size) =
+        if padded.is_null() { (*buf, nbytes) } else { (padded, max_stream_size) };
 
     let outbuf = libc::malloc(outbuf_size);
     if outbuf.is_null() {
+        libc::free(padded);
         zfp_stream_close(zfp_stream);
         h5err!("Can't allocate decompression buffer", H5E_PLIST, H5E_CALLBACK);
         return 0;
@@ -682,12 +751,13 @@ unsafe fn filter_zfp_decompress(
 
     if field.is_null() {
         libc::free(outbuf);
+        libc::free(padded);
         zfp_stream_close(zfp_stream);
         h5err!("Failed to create ZFP field", H5E_PLIST, H5E_CALLBACK);
         return 0;
     }
 
-    let bitstream = stream_open((*buf).cast(), nbytes);
+    let bitstream = stream_open(stream_buf.cast(), stream_size);
     zfp_stream_set_bit_stream(zfp_stream, bitstream);
     zfp_stream_rewind(zfp_stream);
 
@@ -696,6 +766,7 @@ unsafe fn filter_zfp_decompress(
     stream_close(bitstream);
     zfp_field_free(field);
     zfp_stream_close(zfp_stream);
+    libc::free(padded);
 
     if status == 0 {
         libc::free(outbuf);
@@ -707,4 +778,93 @@ unsafe fn filter_zfp_decompress(
     *buf = outbuf;
     *buf_size = outbuf_size;
     outbuf_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the filter on a copy of `input`, the way libhdf5 calls it.
+    fn run_filter(flags: c_uint, cd_values: &[u32], input: &[u8]) -> Option<Vec<u8>> {
+        h5lock!({
+            let mut buf_size = input.len();
+            let mut buf = libc::malloc(input.len().max(1));
+            assert!(!buf.is_null());
+            ptr::copy_nonoverlapping(input.as_ptr(), buf.cast::<u8>(), input.len());
+            let nbytes = filter_zfp(
+                flags,
+                cd_values.len(),
+                cd_values.as_ptr(),
+                input.len(),
+                addr_of_mut!(buf_size),
+                addr_of_mut!(buf),
+            );
+            let output = (nbytes != 0)
+                .then(|| slice::from_raw_parts(buf.cast::<u8>().cast_const(), nbytes).to_vec());
+            libc::free(buf);
+            output
+        })
+    }
+
+    #[test]
+    fn test_zfp_decompress_sizes() {
+        // 256 blocks of 4 doubles: at most 64 + 64 * 5 + 8 bits each, in 64-bit words, plus one
+        assert_eq!(decompress_sizes(8, &[1024], 1), Some((8192, 256, 12552)));
+        assert_eq!(decompress_sizes(8, &[1024], 1000), Some((8192, 256_000, 32008)));
+        assert_eq!(decompress_sizes(4, &[5, 9], 16), Some((180, 96, 488)));
+        // no dimensions, or more than zfp has
+        assert_eq!(decompress_sizes(8, &[], 1), None);
+        assert_eq!(decompress_sizes(8, &[2; 5], 1), None);
+        // no elements
+        assert_eq!(decompress_sizes(8, &[1024, 0], 1), None);
+        // a chunk of 4 GiB or more is valid in the 2.0 file format
+        #[cfg(target_pointer_width = "64")]
+        {
+            let sizes = Some((1 << 32, 1 << 27, 6_576_668_680));
+            assert_eq!(decompress_sizes(8, &[1 << 29], 1), sizes);
+            let sizes = Some((1 << 32, 1 << 26, 5_368_709_128));
+            assert_eq!(decompress_sizes(4, &[1 << 15, 1 << 15], 1), sizes);
+            // the array fits, the largest stream that zfp could read for it does not
+            assert_eq!(decompress_sizes(1, &[1 << 36], c_uint::MAX), None);
+        }
+        // sizes that overflow
+        assert_eq!(decompress_sizes(8, &[usize::MAX], 1), None);
+        assert_eq!(decompress_sizes(1, &[usize::MAX, 2], 1), None);
+        assert_eq!(decompress_sizes(1, &[1 << (usize::BITS - 2); 4], 1), None);
+    }
+
+    #[test]
+    fn test_zfp_decompress_bounds() {
+        let data: Vec<u8> = (0..1024).flat_map(|i| (i as f32).sin().to_ne_bytes()).collect();
+        let modes = [
+            ZfpMode::FixedRate(16.0),
+            ZfpMode::FixedPrecision(20),
+            ZfpMode::FixedAccuracy(1e-3),
+            ZfpMode::Reversible,
+        ];
+        for mode in modes {
+            let (cd_values, _) =
+                unsafe { compute_hdr_cd_values(zfp_type_zfp_type_float, 1, &[1024], mode) };
+            let stream = run_filter(0, &cd_values, &data).unwrap();
+            let decoded = run_filter(H5Z_FLAG_REVERSE, &cd_values, &stream).unwrap();
+            assert_eq!(decoded.len(), data.len(), "{mode:?}");
+            if mode == ZfpMode::Reversible {
+                assert_eq!(decoded, data);
+            }
+
+            // Streams that are shorter than the header says, or that are not zfp streams at all.
+            // zfp cannot tell; the filter must fail or decode within the stream it was given.
+            let junk = vec![0xff_u8; 64];
+            for bad in [&stream[..0], &stream[..8], &stream[..stream.len() / 2], &junk[..]] {
+                let decoded = run_filter(H5Z_FLAG_REVERSE, &cd_values, bad);
+                // every one of the 256 blocks takes at least one bit, at a fixed rate 64 bits
+                let min_bits = if matches!(mode, ZfpMode::FixedRate(_)) { 256 * 64 } else { 256 };
+                if bad.len() * 8 < min_bits {
+                    assert_eq!(decoded, None, "{mode:?}, {} bytes", bad.len());
+                } else {
+                    assert_eq!(decoded.map(|d| d.len()), Some(data.len()), "{mode:?}");
+                }
+            }
+        }
+    }
 }

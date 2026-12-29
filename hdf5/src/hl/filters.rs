@@ -1086,8 +1086,7 @@ mod tests {
                 .with_data(&data)
                 .chunk((2, 5, 5, 1, 1))
                 .zfp_accuracy(0.125, vec![2, 5, 5, 1, 1], 4)
-                .create("zfp_precision_1d")
-                .unwrap_err();
+                .create("zfp_precision_1d");
 
             assert_err!(bad_result, "ZFP filter supports up to 4D data only");
         });
@@ -1218,5 +1217,40 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "zfp")]
+    fn test_zfp_short_chunk() {
+        use hdf5_sys::h5d::H5Dwrite_chunk;
+        use hdf5_sys::h5p::H5P_DEFAULT;
+
+        use crate::internal_prelude::*;
+
+        with_tmp_file(|file| {
+            let ds = file
+                .new_dataset::<f32>()
+                .shape(1024)
+                .chunk(1024)
+                .zfp_rate(32.0, vec![1024], 4)
+                .create("zfp_short_chunk")
+                .unwrap();
+
+            // Store 16 bytes as the chunk; at 32 bits per value the zfp stream is 4096 bytes.
+            let chunk = [0xa5_u8; 16];
+            let offset: [hsize_t; 1] = [0];
+            h5call!(H5Dwrite_chunk(
+                ds.id(),
+                H5P_DEFAULT,
+                0,
+                offset.as_ptr(),
+                chunk.len(),
+                chunk.as_ptr().cast()
+            ))
+            .unwrap();
+            assert_eq!(ds.chunk_info(0).unwrap().size, 16);
+
+            assert_err!(ds.read_raw::<f32>(), "ZFP stream is shorter than its header requires");
+        });
     }
 }
