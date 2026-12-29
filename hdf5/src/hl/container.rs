@@ -822,7 +822,7 @@ pub mod tests {
 
             let attr = file.new_attr::<VarLenUnicode>().shape(Extents::Null).create("a").unwrap();
             let err = attr.read_scalar::<VarLenUnicode>().unwrap_err();
-            assert_eq!(err.to_string(), "cannot read a scalar from a null dataspace");
+            assert_eq!(err.to_string(), "trying to read a non-scalar using a scalar method");
             assert_is_internal(&err);
 
             // nothing to read, as before
