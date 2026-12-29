@@ -10,6 +10,7 @@
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
 - Adding hdf5 2.3.1 as known version
+- Correct an argument name in `H5Pset_vol`
 ## hdf5-src unreleased
 - Bundling hdf5 2.3.1
 

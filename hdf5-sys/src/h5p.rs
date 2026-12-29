@@ -844,7 +844,7 @@ unsafe extern "C" {
     pub unsafe fn H5Pget_vol_id(plist_id: hid_t, vol_id: *mut hid_t) -> herr_t;
     pub unsafe fn H5Pget_vol_info(plist_id: hid_t, vol_info: *mut *mut c_void) -> herr_t;
     pub unsafe fn H5Pset_vol(
-        plist_id: hid_t, new_vol_id: hid_t, new_vol_id: *const c_void,
+        plist_id: hid_t, new_vol_id: hid_t, new_vol_info: *const c_void,
     ) -> herr_t;
 }
 
