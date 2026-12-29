@@ -227,6 +227,7 @@ impl<'a> Reader<'a> {
     pub fn read_scalar<T: H5Type>(&self) -> Result<T> {
         let obj_ndim = self.obj.get_shape()?.ndim();
         ensure!(obj_ndim == 0, "ndim mismatch: expected scalar, got {}", obj_ndim);
+        ensure!(self.obj.is_scalar(), "trying to read a non-scalar using a scalar method");
         let mut val = mem::MaybeUninit::<T>::uninit();
         self.read_into_buf(val.as_mut_ptr(), None, None).map(|()| unsafe { val.assume_init() })
     }
@@ -805,6 +806,28 @@ pub mod tests {
             let scalar = file.new_dataset::<i32>().shape(()).create("s").unwrap();
             scalar.write_scalar(&42i32).unwrap();
             assert_eq!(scalar.read_scalar::<i32>().unwrap(), 42);
+        })
+    }
+
+    /// A null dataspace has no dimensions and no element, so there is no scalar to read.
+    #[test]
+    pub fn test_read_scalar_null_dataspace() {
+        use hdf5_types::VarLenUnicode;
+
+        with_tmp_file(|file| {
+            let ds = file.new_dataset::<u64>().shape(Extents::Null).create("d").unwrap();
+            let err = ds.read_scalar::<u64>().unwrap_err();
+            assert_eq!(err.to_string(), "trying to read a non-scalar using a scalar method");
+            assert_is_internal(&err);
+
+            let attr = file.new_attr::<VarLenUnicode>().shape(Extents::Null).create("a").unwrap();
+            let err = attr.read_scalar::<VarLenUnicode>().unwrap_err();
+            assert_eq!(err.to_string(), "cannot read a scalar from a null dataspace");
+            assert_is_internal(&err);
+
+            // nothing to read, as before
+            assert!(ds.read_raw::<u64>().unwrap().is_empty());
+            assert!(attr.read_raw::<VarLenUnicode>().unwrap().is_empty());
         })
     }
 

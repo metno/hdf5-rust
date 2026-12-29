@@ -337,7 +337,7 @@ pub struct DatasetCreateBuilder {
     filters: Vec<Filter>,
     #[allow(clippy::option_option)]
     alloc_time: Option<Option<AllocTime>>,
-    fill_time: Option<FillTime>,
+    pub(crate) fill_time: Option<FillTime>,
     fill_value: Option<OwnedDynValue>,
     chunk: Option<Vec<usize>>,
     layout: Option<Layout>,
@@ -820,7 +820,7 @@ impl DatasetCreate {
 
     /// Returns the fill value status.
     pub fn fill_value_defined(&self) -> FillValue {
-        self.get_fill_value_defined().unwrap_or(FillValue::Undefined)
+        self.get_fill_value_defined().unwrap_or_default()
     }
 
     #[doc(hidden)]

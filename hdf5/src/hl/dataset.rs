@@ -377,7 +377,13 @@ pub struct DatasetBuilderEmptyShape {
 
 impl DatasetBuilderEmptyShape {
     pub fn create<'n, T: Into<Maybe<&'n str>>>(&self, name: T) -> Result<Dataset> {
-        h5lock!(self.builder.create(&self.dtype, name.into().into(), &self.extents))
+        h5lock!({
+            let fill_time = self.builder.dcpl_builder.fill_time.unwrap_or_default();
+            ensure!(fill_time != FillTime::Never, "FillTime::Never set but no data specified");
+            // For FillTime::IfSet there is no way to set the value to undefined,
+            // so creating such datasets is safe.
+            self.builder.create(&self.dtype, name.into().into(), &self.extents)
+        })
     }
 }
 
