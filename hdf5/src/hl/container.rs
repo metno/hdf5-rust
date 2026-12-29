@@ -16,8 +16,8 @@ use crate::internal_prelude::*;
 
 /// Returns the number of elements in an array of the given shape.
 ///
-/// The shape of a dataset comes from the file, where each dimension is an independent 64-bit
-/// number that HDF5 does not check the product of, so the product can overflow.
+/// This is checked to ensure we do not overrun the memory size
+/// of reads/writes
 fn checked_size(shape: &[Ix]) -> Result<usize> {
     if shape.contains(&0) {
         return Ok(0);
@@ -172,9 +172,10 @@ impl<'a> Reader<'a> {
     /// Reads a dataset/attribute into a vector in memory order.
     pub fn read_raw<T: H5Type>(&self) -> Result<Vec<T>> {
         let space = self.obj.space()?;
-        // HDF5 counts the elements without an overflow check, and reads by that count
-        checked_size(&space.shape())?;
-        let size = space.size();
+        let size = if space.is_null() { 0 } else { checked_size(&space.shape())? };
+        if size == 0 {
+            return Ok(vec![]);
+        }
         let mut vec = Vec::with_capacity(size);
         self.read_into_buf(vec.as_mut_ptr(), None, None).map(|()| {
             unsafe {
@@ -190,16 +191,14 @@ impl<'a> Reader<'a> {
         T: H5Type + Copy,
     {
         let space = self.obj.space()?;
-        // HDF5 counts the elements without an overflow check, and reads by that count
-        checked_size(&space.shape())?;
-        let obj_size = space.size();
+        let size = checked_size(&space.shape())?;
 
-        if buff.len() < obj_size {
+        if buff.len() < size {
             fail!("Buffer size does not match with dataset");
         }
 
         self.read_into_buf(buff.as_mut_ptr(), None, None)?;
-        Ok(obj_size)
+        Ok(size)
     }
 
     /// Reads a dataset/attribute into a 1-dimensional array.
@@ -630,10 +629,15 @@ impl Container {
 
     /// Returns the total number of elements in the dataset/attribute.
     ///
-    /// Fails if the number of elements does not fit a `usize`, which the shape stored in a
-    /// file can be made to do.
-    pub fn size(&self) -> Result<usize> {
+    /// This method is fallible as the product of the shape could
+    /// overflow usize
+    pub fn checked_size(&self) -> Result<usize> {
         checked_size(&self.shape())
+    }
+
+    /// Returns the total number of elements in the dataset/attribute.
+    pub fn size(&self) -> usize {
+        self.checked_size().expect("The size is greater than usize")
     }
 
     /// Returns whether this dataset/attribute is a scalar.
@@ -894,7 +898,7 @@ pub mod tests {
                 assert_eq!(shape, dims.map(|dim| dim as usize));
 
                 let msg = format!("Number of elements in shape {shape:?} overflows usize");
-                let err = ds.size().unwrap_err();
+                let err = ds.checked_size().unwrap_err();
                 assert_eq!(err.to_string(), msg);
                 assert_is_internal(&err);
                 let err = ds.read_slice::<u8, _, Ix4>(s![.., .., .., ..]).unwrap_err();
@@ -917,7 +921,7 @@ pub mod tests {
 
             // a dimension of length zero leaves no elements, whatever the other ones are
             let ds = create(&file, "empty", [1 << 16, 1 << 16, 0, 1 << 16]);
-            assert_eq!(ds.size().unwrap(), 0);
+            assert_eq!(ds.size(), 0);
             assert!(ds.read_raw::<u8>().unwrap().is_empty());
             assert_eq!(
                 ds.read_slice::<u8, _, Ix4>(s![..2, ..2, .., ..2]).unwrap().dim(),
