@@ -6,7 +6,9 @@
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
+- Adding hdf5 2.3.1 as known version
 ## hdf5-src unreleased
+- Bundling hdf5 2.3.1
 
 ## hdf5 0.15.5
 Release date: Dec 22, 2026
