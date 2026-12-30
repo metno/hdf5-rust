@@ -833,7 +833,10 @@ impl DatasetCreate {
                 unsafe {
                     buf.set_len(tp.size());
                 }
-                Ok(Some(unsafe { OwnedDynValue::from_raw(tp.clone(), buf.into_boxed_slice()) }))
+                // SAFETY: the buffer was filled in by the HDF5 library, which owns any
+                // variable-length data it refers to and allocated it with its own allocator.
+                let value = unsafe { OwnedDynValue::from_raw(tp.clone(), buf.into_boxed_slice()) };
+                Ok(Some(value.map_err(|err| Error::from(err.to_string()))?))
             }
             FillValue::Undefined => Ok(None),
         }

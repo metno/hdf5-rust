@@ -8,6 +8,15 @@
 - Fixed blosc over/under-runs in filter pipelines
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
+- **Breaking:** `DynValue::new`, `dyn_value::DynCompound::new` and `dyn_value::DynArray::new` are replaced by `DynValue::try_new`, `dyn_value::DynCompound::try_new` and `dyn_value::DynArray::try_new`, which return `Result<_, DynValueError>` instead of the value. The length of the buffer and the layout of the type descriptor are verified (previously only by a debug assertion, so release builds read out of bounds), and type descriptors which contain a variable-length type (`VarLenArray`, `VarLenAscii`, `VarLenUnicode`) or a reference are rejected, as the pointers of such values can not be verified. To migrate, rename the call and handle the error (e.g. `DynValue::try_new(&tp, &buf)?`); for buffers with variable-length data, use the new `unsafe { DynValue::new_unchecked_pointers(&tp, &buf) }?` and uphold its documented safety requirements, or move the value into an `OwnedDynValue` and use `OwnedDynValue::get()`
+- **Breaking:** Removed the public constructor `dyn_value::DynVarLenString::new`, and `DynArray::try_new(tp, buf, None)` (a variable-length array) always returns an error: both would follow an unverifiable pointer taken from the buffer. These values are still obtained from `DynValue::new_unchecked_pointers` or from the `DynValue` of an `OwnedDynValue`
+- **Breaking:** The hidden `OwnedDynValue::from_raw` returns `Result<OwnedDynValue, DynValueError>` and verifies the length of the buffer against the type descriptor
+- Added `DynValueError`
+- Added the unsafe `DynValue::new_unchecked_pointers`, which verifies lengths and layout like `DynValue::try_new` but accepts variable-length types, trusting the pointers stored in the buffer
+- `DynValue` reads from buffers of any alignment
+- A variable-length array with a null pointer and a non-zero length is treated as empty by `DynValue`
+- Dropping an `OwnedDynValue` of a reference type no longer panics
+- Cloning an `OwnedDynValue` panics if memory for its variable-length data can not be allocated, instead of writing through a null pointer
 ## hdf5-sys unreleased
 - Adding hdf5 2.3.1 as known version
 - Correct an argument name in `H5Pset_vol`
