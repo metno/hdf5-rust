@@ -121,12 +121,47 @@ fn checked_compound_size(tp: &CompoundType, pointers: Pointers) -> Result<usize,
 /// match its type descriptor after all, which would be a bug in this module.
 const VALIDATED: &str = "the layout of a dynamic value is validated when it is constructed";
 
-unsafe trait DynDrop {
-    fn dyn_drop(&mut self) {}
+/// Frees the variable-length data which a dynamic value refers to.
+trait DynDrop {
+    /// Frees the memory behind every pointer stored in the buffer of this value, at all
+    /// nesting levels. The buffer itself is neither freed nor modified, so the pointers in it
+    /// are dangling afterwards.
+    ///
+    /// # Safety
+    ///
+    /// - The value must own the variable-length data it refers to, and that data must have
+    ///   been allocated with the allocator of this crate (`crate::malloc`), which is the one
+    ///   the HDF5 library uses for the data it returns.
+    /// - This must be called at most once for a given buffer.
+    /// - After the call, the buffer must not be interpreted as a value of its type again:
+    ///   no other dynamic view of it may be used, and it must not be cloned or cast.
+    unsafe fn dyn_drop(&mut self) {}
 }
 
-unsafe trait DynClone {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError>;
+/// Makes a deep copy of a dynamic value.
+trait DynClone {
+    /// Turns `out` into a deep copy of this value: every pointer to variable-length data in
+    /// `out` is replaced by a pointer to a new allocation holding a copy of that data, at
+    /// all nesting levels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the length of `out` does not match the size of this value.
+    ///
+    /// # Safety
+    ///
+    /// The call itself only performs writes which are checked against the length of `out`.
+    /// Its result is however meant to become a value which owns its data, and which is
+    /// eventually passed to [`DynDrop::dyn_drop`]. That is only sound if the caller upholds
+    /// the following; otherwise the same allocation is freed twice, or a pointer which was
+    /// never allocated is freed:
+    ///
+    /// - On entry, `out` must be a bitwise copy of the buffer of this value. A null pointer
+    ///   is not written at all, and relies on `out` already holding it.
+    /// - On `Err`, `out` may hold a mix of new pointers and pointers still shared with the
+    ///   original. It must then be discarded as plain bytes, and never be treated as a
+    ///   value which owns its data. This leaks the new allocations.
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError>;
 }
 
 /// A dynamically-typed integer.
@@ -170,8 +205,8 @@ impl DynInteger {
     }
 }
 
-unsafe impl DynClone for DynInteger {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynInteger {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
         match self {
             Self::Int8(x) => write_raw(out, *x),
             Self::Int16(x) => write_raw(out, *x),
@@ -238,8 +273,8 @@ impl DynFloat {
     }
 }
 
-unsafe impl DynClone for DynFloat {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynFloat {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
         match self {
             #[cfg(feature = "f16")]
             Self::Float16(x) => write_raw(out, *x),
@@ -286,11 +321,12 @@ pub enum DynScalar {
     Boolean(bool),
 }
 
-unsafe impl DynClone for DynScalar {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynScalar {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+        // SAFETY: `out` is passed on as is, under the guarantees of the caller.
         match self {
-            Self::Integer(x) => x.dyn_clone(out),
-            Self::Float(x) => x.dyn_clone(out),
+            Self::Integer(x) => unsafe { x.dyn_clone(out) },
+            Self::Float(x) => unsafe { x.dyn_clone(out) },
             Self::Boolean(x) => write_raw(out, *x),
         }
     }
@@ -341,9 +377,10 @@ impl<'a> DynEnum<'a> {
     }
 }
 
-unsafe impl DynClone for DynEnum<'_> {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
-        self.value.dyn_clone(out)
+impl DynClone for DynEnum<'_> {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+        // SAFETY: `out` is passed on as is, under the guarantees of the caller.
+        unsafe { self.value.dyn_clone(out) }
     }
 }
 
@@ -417,20 +454,25 @@ impl<'a> DynCompound<'a> {
     }
 }
 
-unsafe impl DynDrop for DynCompound<'_> {
-    fn dyn_drop(&mut self) {
+impl DynDrop for DynCompound<'_> {
+    unsafe fn dyn_drop(&mut self) {
         for (_, mut value) in self.iter() {
-            value.dyn_drop();
+            // SAFETY: the caller guarantees that this value owns its data, which then holds
+            // for each of its fields; every field is visited once.
+            unsafe { value.dyn_drop() };
         }
     }
 }
 
-unsafe impl DynClone for DynCompound<'_> {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynCompound<'_> {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
         check_len(self.tp.size, out.len())?;
         for (i, (_, mut value)) in self.iter().enumerate() {
             let field = &self.tp.fields[i];
-            value.dyn_clone(&mut out[field.offset..(field.offset + field.ty.size())])?;
+            // SAFETY: `out` is a bitwise copy of `self.buf` (guaranteed by the caller), so
+            // the bytes of this field in `out` are a bitwise copy of the bytes of `value`.
+            // An error is passed on to the caller, who discards `out`.
+            unsafe { value.dyn_clone(&mut out[field.offset..(field.offset + field.ty.size())]) }?;
         }
         Ok(())
     }
@@ -567,13 +609,18 @@ impl<'a> DynArray<'a> {
     }
 }
 
-unsafe impl DynDrop for DynArray<'_> {
-    fn dyn_drop(&mut self) {
+impl DynDrop for DynArray<'_> {
+    unsafe fn dyn_drop(&mut self) {
         for mut value in self.iter() {
-            value.dyn_drop();
+            // SAFETY: the caller guarantees that this value owns its data, which then holds
+            // for each of its elements; every element is visited once.
+            unsafe { value.dyn_drop() };
         }
         if let Some(hvl) = self.get_hvl() {
             if !hvl.ptr.is_null() {
+                // SAFETY: the caller guarantees that the elements were allocated with the
+                // allocator of this crate and are not used again; they were read for the
+                // last time by the loop above.
                 unsafe {
                     crate::free(hvl.ptr.cast());
                 }
@@ -582,8 +629,8 @@ unsafe impl DynDrop for DynArray<'_> {
     }
 }
 
-unsafe impl DynClone for DynArray<'_> {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynArray<'_> {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
         let size = self.tp.size();
         let (buf, len) = self.get_elements();
         let out = if self.len.is_none() {
@@ -609,7 +656,11 @@ unsafe impl DynClone for DynArray<'_> {
         };
         check_len(buf.len(), out.len())?;
         for (i, mut value) in self.iter().take(len).enumerate() {
-            value.dyn_clone(&mut out[(i * size)..((i + 1) * size)])?;
+            // SAFETY: the bytes of this element in `out` are a bitwise copy of the bytes
+            // of `value`: for a fixed-size array as guaranteed by the caller, for a
+            // variable-length array as copied into the new allocation above. An error is
+            // passed on to the caller, who discards `out` and with it the new allocation.
+            unsafe { value.dyn_clone(&mut out[(i * size)..((i + 1) * size)]) }?;
         }
         Ok(())
     }
@@ -674,8 +725,8 @@ impl<'a> DynFixedString<'a> {
     }
 }
 
-unsafe impl DynClone for DynFixedString<'_> {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynFixedString<'_> {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
         check_len(self.buf.len(), out.len())?;
         out.clone_from_slice(self.buf);
         Ok(())
@@ -761,9 +812,11 @@ impl<'a> DynVarLenString<'a> {
     }
 }
 
-unsafe impl DynDrop for DynVarLenString<'_> {
-    fn dyn_drop(&mut self) {
+impl DynDrop for DynVarLenString<'_> {
+    unsafe fn dyn_drop(&mut self) {
         if !self.get_ptr().is_null() {
+            // SAFETY: the caller guarantees that the string was allocated with the allocator
+            // of this crate and is not used again.
             unsafe {
                 crate::free(self.get_ptr() as *mut _);
             }
@@ -771,8 +824,8 @@ unsafe impl DynDrop for DynVarLenString<'_> {
     }
 }
 
-unsafe impl DynClone for DynVarLenString<'_> {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynVarLenString<'_> {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
         // This check guards the unsafe write below.
         check_len(mem::size_of::<*const u8>(), out.len())?;
         if !self.get_ptr().is_null() {
@@ -837,19 +890,21 @@ pub enum DynString<'a> {
     VarLen(DynVarLenString<'a>),
 }
 
-unsafe impl DynDrop for DynString<'_> {
-    fn dyn_drop(&mut self) {
+impl DynDrop for DynString<'_> {
+    unsafe fn dyn_drop(&mut self) {
         if let DynString::VarLen(string) = self {
-            string.dyn_drop();
+            // SAFETY: guaranteed by the caller.
+            unsafe { string.dyn_drop() };
         }
     }
 }
 
-unsafe impl DynClone for DynString<'_> {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynString<'_> {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+        // SAFETY: `out` is passed on as is, under the guarantees of the caller.
         match self {
-            Self::Fixed(x) => x.dyn_clone(out),
-            Self::VarLen(x) => x.dyn_clone(out),
+            Self::Fixed(x) => unsafe { x.dyn_clone(out) },
+            Self::VarLen(x) => unsafe { x.dyn_clone(out) },
         }
     }
 }
@@ -992,25 +1047,27 @@ impl<'a> DynValue<'a> {
     }
 }
 
-unsafe impl DynDrop for DynValue<'_> {
-    fn dyn_drop(&mut self) {
+impl DynDrop for DynValue<'_> {
+    unsafe fn dyn_drop(&mut self) {
+        // SAFETY: guaranteed by the caller.
         match self {
-            Self::Compound(x) => x.dyn_drop(),
-            Self::Array(x) => x.dyn_drop(),
-            Self::String(x) => x.dyn_drop(),
+            Self::Compound(x) => unsafe { x.dyn_drop() },
+            Self::Array(x) => unsafe { x.dyn_drop() },
+            Self::String(x) => unsafe { x.dyn_drop() },
             _ => (),
         }
     }
 }
 
-unsafe impl DynClone for DynValue<'_> {
-    fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+impl DynClone for DynValue<'_> {
+    unsafe fn dyn_clone(&mut self, out: &mut [u8]) -> Result<(), DynValueError> {
+        // SAFETY: `out` is passed on as is, under the guarantees of the caller.
         match self {
-            Self::Scalar(x) => x.dyn_clone(out),
-            Self::Enum(x) => x.dyn_clone(out),
-            Self::Compound(x) => x.dyn_clone(out),
-            Self::Array(x) => x.dyn_clone(out),
-            Self::String(x) => x.dyn_clone(out),
+            Self::Scalar(x) => unsafe { x.dyn_clone(out) },
+            Self::Enum(x) => unsafe { x.dyn_clone(out) },
+            Self::Compound(x) => unsafe { x.dyn_clone(out) },
+            Self::Array(x) => unsafe { x.dyn_clone(out) },
+            Self::String(x) => unsafe { x.dyn_clone(out) },
         }
     }
 }
@@ -1144,7 +1201,11 @@ impl Drop for OwnedDynValue {
         // Never panic in the destructor: a value which can not be interpreted (a reference)
         // does not own anything that could be freed here.
         if let Ok(mut value) = self.try_get() {
-            value.dyn_drop();
+            // SAFETY: an `OwnedDynValue` owns the variable-length data its buffer refers to,
+            // allocated with the allocator of this crate (see `new()`, `from_raw()` and
+            // `clone()`). This is the destructor, so it runs once and the buffer is not
+            // interpreted again; `cast()` swaps in an empty value before it gets here.
+            unsafe { value.dyn_drop() };
         }
     }
 }
@@ -1155,7 +1216,9 @@ impl Clone for OwnedDynValue {
     /// Panics if the value is, or contains, a reference, which is not supported.
     fn clone(&self) -> Self {
         let mut buf = self.buf.clone();
-        self.get().dyn_clone(&mut buf).expect(VALIDATED);
+        // SAFETY: `buf` is a bitwise copy of the buffer of `self`. Should the clone fail,
+        // the panic discards `buf` as plain bytes, so it never becomes an owning value.
+        unsafe { self.get().dyn_clone(&mut buf) }.expect(VALIDATED);
         Self { tp: self.tp.clone(), buf }
     }
 }
