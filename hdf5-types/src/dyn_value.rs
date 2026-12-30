@@ -31,6 +31,9 @@ pub enum DynValueError {
     VarLenType,
     /// The type is, or contains, a reference, which is not supported by dynamic values.
     UnsupportedReference,
+    /// Memory for a copy of variable-length data could not be allocated. No constructor
+    /// returns this; it is the reason given when cloning an [`OwnedDynValue`] panics.
+    AllocationFailed,
 }
 
 impl StdError for DynValueError {}
@@ -48,6 +51,9 @@ impl Display for DynValueError {
             }
             Self::UnsupportedReference => {
                 write!(f, "dyn value error: references are not supported")
+            }
+            Self::AllocationFailed => {
+                write!(f, "dyn value error: unable to allocate memory for variable-length data")
             }
         }
     }
@@ -120,6 +126,28 @@ fn checked_compound_size(tp: &CompoundType, pointers: Pointers) -> Result<usize,
 /// The message of the panic when a value which was validated on construction turns out not to
 /// match its type descriptor after all, which would be a bug in this module.
 const VALIDATED: &str = "the layout of a dynamic value is validated when it is constructed";
+
+/// Allocates `len` bytes with the allocator of this crate and copies `src` to the start of
+/// them.
+///
+/// `len` must not be zero: an allocation of no bytes may yield a null pointer, which could
+/// not be told from a failure. Callers handle empty data without allocating.
+///
+/// The caller owns the returned allocation, which is to be freed with `crate::free`.
+fn malloc_copy(src: &[u8], len: usize) -> Result<*mut u8, DynValueError> {
+    if len == 0 || len < src.len() {
+        return Err(DynValueError::InvalidLayout);
+    }
+    // SAFETY: allocating has no requirements.
+    let dst = unsafe { crate::malloc(len) }.cast::<u8>();
+    if dst.is_null() {
+        return Err(DynValueError::AllocationFailed);
+    }
+    // SAFETY: `dst` is non-null and valid for writes of `len >= src.len()` bytes, and a new
+    // allocation can not overlap `src`.
+    unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+    Ok(dst)
+}
 
 /// Frees the variable-length data which a dynamic value refers to.
 trait DynDrop {
@@ -643,9 +671,14 @@ impl DynClone for DynArray<'_> {
             if hvl.len != len {
                 return Err(DynValueError::InvalidLayout);
             }
+            if buf.is_empty() {
+                // There is nothing to copy, so nothing is allocated: an empty array is a
+                // null pointer with a length of zero, as in `VarLenArray`.
+                return write_raw(out, hvl_t { len: 0, ptr: ptr::null_mut() });
+            }
+            // Nothing has been written to `out` yet if this fails.
+            let dst = malloc_copy(buf, buf.len())?;
             unsafe {
-                let dst = crate::malloc(buf.len()).cast::<u8>();
-                ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len());
                 // Alignment is always at least usize for pointers from `hdf5-c`
                 let outptr = out.as_mut_ptr().cast::<hvl_t>();
                 ptr::write(ptr::addr_of_mut!((*outptr).ptr), dst.cast());
@@ -829,10 +862,14 @@ impl DynClone for DynVarLenString<'_> {
         // This check guards the unsafe write below.
         check_len(mem::size_of::<*const u8>(), out.len())?;
         if !self.get_ptr().is_null() {
+            let raw_len = self.raw_len();
+            // SAFETY: the pointer is not null, and valid for reads of the `raw_len` bytes
+            // before the terminating nul byte (see `new_trusted()`).
+            let bytes = unsafe { slice::from_raw_parts(self.get_ptr(), raw_len) };
+            let len = raw_len.checked_add(1).ok_or(DynValueError::AllocationFailed)?;
+            // Nothing has been written to `out` yet if this fails.
+            let dst = malloc_copy(bytes, len)?;
             unsafe {
-                let raw_len = self.raw_len();
-                let dst = crate::malloc(raw_len + 1).cast();
-                ptr::copy_nonoverlapping(self.get_ptr(), dst, raw_len);
                 dst.add(raw_len).write(0);
                 // Alignment is always at least usize for pointers from `hdf5-c`
                 let outptr = out.as_mut_ptr().cast::<*const u8>();
@@ -1213,12 +1250,15 @@ impl Drop for OwnedDynValue {
 impl Clone for OwnedDynValue {
     /// # Panics
     ///
-    /// Panics if the value is, or contains, a reference, which is not supported.
+    /// Panics if the value is, or contains, a reference, which is not supported, or if
+    /// memory for a copy of its variable-length data can not be allocated.
     fn clone(&self) -> Self {
         let mut buf = self.buf.clone();
         // SAFETY: `buf` is a bitwise copy of the buffer of `self`. Should the clone fail,
         // the panic discards `buf` as plain bytes, so it never becomes an owning value.
-        unsafe { self.get().dyn_clone(&mut buf) }.expect(VALIDATED);
+        if let Err(err) = unsafe { self.get().dyn_clone(&mut buf) } {
+            panic!("unable to clone a dynamic value: {err}");
+        }
         Self { tp: self.tp.clone(), buf }
     }
 }
@@ -1642,6 +1682,7 @@ mod tests {
             err.to_string(),
             "dyn value error: buffer of 1 bytes does not match type of 8 bytes"
         );
+        assert!(DynValueError::AllocationFailed.to_string().contains("allocate"));
         let err: Box<dyn std::error::Error> = Box::new(DynValueError::VarLenType);
         assert!(err.to_string().contains("variable-length"));
     }
@@ -1665,6 +1706,70 @@ mod tests {
         assert_eq!(val, OwnedDynValue::new(42u64));
         assert_eq!(val.clone().cast::<u64>().unwrap(), 42);
         assert!(val.cast::<u32>().is_err());
+    }
+
+    #[test]
+    fn test_malloc_copy() {
+        // an empty allocation is refused, as its null pointer could be taken for a failure
+        assert_eq!(malloc_copy(&[], 0).err(), Some(DynValueError::InvalidLayout));
+
+        let ptr = malloc_copy(b"abc", 4).unwrap();
+        assert_eq!(unsafe { slice::from_raw_parts(ptr, 3) }, b"abc");
+        unsafe { crate::free(ptr.cast()) };
+
+        // never copies more than was allocated
+        assert_eq!(malloc_copy(b"abc", 2).err(), Some(DynValueError::InvalidLayout));
+    }
+
+    #[test]
+    fn test_dyn_value_clone_empty_varlen() {
+        // an empty variable-length array and string with non-null pointers
+        #[derive(Clone, Debug, PartialEq)]
+        #[repr(C)]
+        struct Empty {
+            array: VarLenArray<u32>,
+            string: VarLenUnicode,
+        }
+        unsafe impl crate::h5type::H5Type for Empty {
+            fn type_descriptor() -> TypeDescriptor {
+                type Array = VarLenArray<u32>;
+                TD::Compound(CompoundType {
+                    fields: vec![
+                        CompoundField::typed::<Array>("array", offset_of!(Empty, array), 0),
+                        CompoundField::typed::<VarLenUnicode>(
+                            "string",
+                            offset_of!(Empty, string),
+                            1,
+                        ),
+                    ],
+                    size: size_of::<Empty>(),
+                })
+            }
+        }
+        let tp = Empty::type_descriptor();
+        let mut buf = vec![0u8; size_of::<Empty>()];
+        let array = malloc_copy(&[], 1).unwrap();
+        let string = malloc_copy(&[0], 1).unwrap();
+        let hvl = hvl_t { len: 0, ptr: array.cast() };
+        write_raw(&mut buf[offset_of!(Empty, array)..][..size_of::<hvl_t>()], hvl).unwrap();
+        write_raw(&mut buf[offset_of!(Empty, string)..][..size_of::<usize>()], string).unwrap();
+
+        let val = unsafe { OwnedDynValue::from_raw(tp, buf.into_boxed_slice()) }.unwrap();
+        let cloned = val.clone();
+        assert_eq!(cloned, val);
+        assert_eq!(format!("{cloned:?}"), r#"{array: [], string: ""}"#);
+        // the empty array is not allocated, and the string has its own allocation
+        let cloned_buf = unsafe { cloned.get_buf() };
+        let hvl: hvl_t =
+            read_raw(&cloned_buf[offset_of!(Empty, array)..][..size_of::<hvl_t>()]).unwrap();
+        assert_eq!((hvl.len, hvl.ptr.is_null()), (0, true));
+        let cloned_string: *mut u8 =
+            read_raw(&cloned_buf[offset_of!(Empty, string)..][..size_of::<usize>()]).unwrap();
+        assert!(!cloned_string.is_null());
+        assert_ne!(cloned_string, string);
+        // and it converts to the typed value
+        let empty = cloned.cast::<Empty>().ok().unwrap();
+        assert_eq!((empty.array.len(), empty.string.as_str()), (0, ""));
     }
 
     #[test]

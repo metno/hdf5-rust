@@ -16,6 +16,7 @@
 - `DynValue` reads from buffers of any alignment
 - A variable-length array with a null pointer and a non-zero length is treated as empty by `DynValue`
 - Dropping an `OwnedDynValue` of a reference type no longer panics
+- Cloning an `OwnedDynValue` panics if memory for its variable-length data can not be allocated, instead of writing through a null pointer
 ## hdf5-sys unreleased
 - Adding hdf5 2.3.1 as known version
 - Correct an argument name in `H5Pset_vol`
